@@ -132,6 +132,7 @@ def generate_plan_options_for_players(
     player_profiles,
     requested_date_range=None,
     option_count=PLAN_OPTION_COUNT,
+    conversation_history="",
 ):
     player_context = [build_player_context(profile) for profile in player_profiles]
     today = timezone.localdate()
@@ -144,6 +145,7 @@ def generate_plan_options_for_players(
         start_date=start_date,
         end_date=end_date,
         option_count=option_count,
+        conversation_history=conversation_history,
     )
     client = GroqChatClient()
     raw_content = client.chat_json(system_prompt=system_prompt, user_prompt=user_prompt)
@@ -179,7 +181,15 @@ def generate_plan_options_for_players(
     return draft, options
 
 
-def build_plan_generation_prompts(*, coach_user, player_context, start_date, end_date=None, option_count=PLAN_OPTION_COUNT):
+def build_plan_generation_prompts(
+    *,
+    coach_user,
+    player_context,
+    start_date,
+    end_date=None,
+    option_count=PLAN_OPTION_COUNT,
+    conversation_history="",
+):
     date_rules = [f"Every option must start on {start_date.isoformat()}."]
     prompt_dates = {"plan_start_date": start_date.isoformat()}
     option_ids = _option_ids(option_count)
@@ -199,49 +209,50 @@ def build_plan_generation_prompts(*, coach_user, player_context, start_date, end
         "All session_type values must be GROUP, TEAM, or INDIVIDUAL. "
         "All intensity values must be LOW, MEDIUM, or HIGH."
     )
-    user_prompt = json.dumps(
-        {
-            "task": f"Suggest exactly {option_count} training plan options for the coach's selected player or players.",
-            "response_schema": {
-                "options": [
-                    {
-                        "option_id": "option_1",
-                        "title": "string",
-                        "description": "string",
-                        "duration": "string such as '7 days'",
-                        "difficulty": "string",
-                        "focus_areas": ["string"],
-                        "sessions_count": "integer",
-                        "preview_sessions": [
-                            {
-                                "title": "string",
-                                "day_label": "Day 1",
-                                "session_type": "GROUP",
-                                "start_time": "HH:MM",
-                                "end_time": "HH:MM",
-                                "intensity": "MEDIUM",
-                                "location": "string",
-                                "notes": "string",
-                            }
-                        ],
-                    }
-                ]
-            },
-            "rules": [
-                f"Return exactly {option_count} options.",
-                f"Use option_id values {', '.join(option_ids)}.",
-                "Use only realistic football training content.",
-                "If multiple players are provided, make the plan suitable for all selected players together.",
-                "Keep preview_sessions concise but sufficient to create the plan.",
-                "Do not include selected_player_id, screen_context, user_id, coach_id, role, html, or player_id.",
-                *date_rules,
-            ],
-            **prompt_dates,
-            "coach": {"id": str(coach_user.id), "name": coach_user.name},
-            "players": player_context,
+    prompt_payload = {
+        "task": f"Suggest exactly {option_count} training plan options for the coach's selected player or players.",
+        "response_schema": {
+            "options": [
+                {
+                    "option_id": "option_1",
+                    "title": "string",
+                    "description": "string",
+                    "duration": "string such as '7 days'",
+                    "difficulty": "string",
+                    "focus_areas": ["string"],
+                    "sessions_count": "integer",
+                    "preview_sessions": [
+                        {
+                            "title": "string",
+                            "day_label": "Day 1",
+                            "session_type": "GROUP",
+                            "start_time": "HH:MM",
+                            "end_time": "HH:MM",
+                            "intensity": "MEDIUM",
+                            "location": "string",
+                            "notes": "string",
+                        }
+                    ],
+                }
+            ]
         },
-        ensure_ascii=True,
-    )
+        "rules": [
+            f"Return exactly {option_count} options.",
+            f"Use option_id values {', '.join(option_ids)}.",
+            "Use only realistic football training content.",
+            "If multiple players are provided, make the plan suitable for all selected players together.",
+            "Keep preview_sessions concise but sufficient to create the plan.",
+            "Use recent_conversation only to understand follow-up preferences, not as player data.",
+            "Do not include selected_player_id, screen_context, user_id, coach_id, role, html, or player_id.",
+            *date_rules,
+        ],
+        **prompt_dates,
+        "coach": {"id": str(coach_user.id), "name": coach_user.name},
+        "players": player_context,
+    }
+    if conversation_history:
+        prompt_payload["recent_conversation"] = conversation_history
+    user_prompt = json.dumps(prompt_payload, ensure_ascii=True)
     return system_prompt, user_prompt
 
 

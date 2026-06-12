@@ -9,10 +9,11 @@ from openai import OpenAIError
 from rest_framework.test import APIClient
 
 from accounts.models import CoachProfile, PlayerProfile, Position, Role, User, UserRole
-from ai_assistant.models import AIPlanDraft
+from ai_assistant.models import AIChatMessage, AIChatThread, AIPlanDraft
 from ai_assistant.services.coach_ai_assistant_groq import GroqChatClient, GroqServiceUnavailable, GroqTimeout
 from ai_assistant.services.coach_ai_assistant_html import render_answer_html, sanitize_assistant_html
 from ai_assistant.services.coach_ai_assistant_plans import parse_plan_options
+from ai_assistant.services.user_ai_assistant_history import build_chat_title
 from training.models import SessionLifecycle, TrainingPlan, TrainingPlanPlayer, TrainingSession
 
 
@@ -224,6 +225,12 @@ class CoachAIAssistantTests(TestCase):
         )
         PlayerProfile.objects.create(user=self.other_coach_player, coach=self.other_coach, position=self.position)
         self.client.force_authenticate(user=self.coach)
+        self.title_patcher = patch(
+            "ai_assistant.services.user_ai_assistant_history.generate_chat_title",
+            return_value="AI Chat",
+        )
+        self.mock_generate_chat_title = self.title_patcher.start()
+        self.addCleanup(self.title_patcher.stop)
 
     @override_settings(AI_ASSISTANT_ENABLED=True, GROQ_API_KEY="test-key")
     def test_chat_accepts_message_and_response_format_only(self):
@@ -260,6 +267,234 @@ class CoachAIAssistantTests(TestCase):
         self.assertEqual(response.data["actions"], [])
         self.assertEqual(len(response.data["suggested_questions"]), 3)
         mock_chat.assert_called_once()
+
+    @override_settings(AI_ASSISTANT_ENABLED=True, GROQ_API_KEY="test-key")
+    def test_chat_response_creates_thread_and_messages(self):
+        with patch(
+            "ai_assistant.services.coach_ai_assistant_groq.GroqChatClient.chat_text",
+            return_value="Here is a simple recovery tip.",
+        ):
+            response = self.client.post(
+                CHAT_URL,
+                {"message": "hello assistant"},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["chat"]["title"], "AI Chat")
+        thread = AIChatThread.objects.get()
+        self.assertEqual(str(thread.chat_id), response.data["chat"]["chat_id"])
+        messages = list(thread.messages.order_by("created_at"))
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(thread.last_message_preview, "hello assistant")
+        self.assertEqual(messages[0].role, AIChatMessage.ROLE_USER)
+        self.assertEqual(messages[0].content, "hello assistant")
+        self.assertEqual(messages[1].role, AIChatMessage.ROLE_ASSISTANT)
+        self.assertEqual(messages[1].content, "Here is a simple recovery tip.")
+        self.assertEqual(messages[1].mode, AIChatMessage.MODE_CHAT)
+
+    @override_settings(AI_ASSISTANT_ENABLED=True, GROQ_API_KEY="test-key")
+    def test_chat_id_continues_existing_thread_and_uses_history(self):
+        thread = AIChatThread.objects.create(
+            user=self.coach,
+            title="Existing Chat",
+            last_message_preview="First answer",
+        )
+        AIChatMessage.objects.create(
+            thread=thread,
+            role=AIChatMessage.ROLE_USER,
+            content="First question about recovery",
+        )
+        AIChatMessage.objects.create(
+            thread=thread,
+            role=AIChatMessage.ROLE_ASSISTANT,
+            content="First answer about sleep",
+            mode=AIChatMessage.MODE_CHAT,
+        )
+
+        with patch(
+            "ai_assistant.services.coach_ai_assistant_groq.GroqChatClient.chat_text",
+            return_value="Second answer.",
+        ) as mock_chat:
+            response = self.client.post(
+                CHAT_URL,
+                {"message": "What about tomorrow?", "chat_id": str(thread.chat_id)},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["chat"]["chat_id"], str(thread.chat_id))
+        self.assertEqual(AIChatThread.objects.count(), 1)
+        self.assertEqual(thread.messages.count(), 4)
+        thread.refresh_from_db()
+        self.assertEqual(thread.last_message_preview, "What about tomorrow?")
+        self.assertIn("First question about recovery", mock_chat.call_args.kwargs["user_prompt"])
+        self.mock_generate_chat_title.assert_not_called()
+
+    @override_settings(AI_ASSISTANT_ENABLED=True, GROQ_API_KEY="test-key")
+    def test_chat_thread_post_continues_existing_thread(self):
+        thread = AIChatThread.objects.create(
+            user=self.coach,
+            title="Existing Chat",
+            last_message_preview="First question",
+        )
+        AIChatMessage.objects.create(
+            thread=thread,
+            role=AIChatMessage.ROLE_USER,
+            content="First question",
+        )
+        AIChatMessage.objects.create(
+            thread=thread,
+            role=AIChatMessage.ROLE_ASSISTANT,
+            content="First answer",
+            mode=AIChatMessage.MODE_CHAT,
+        )
+
+        with patch(
+            "ai_assistant.services.coach_ai_assistant_groq.GroqChatClient.chat_text",
+            return_value="Continued answer.",
+        ) as mock_chat:
+            response = self.client.post(
+                f"/api/ai/chats/{thread.chat_id}/",
+                {"message": "Continue this chat"},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["chat"]["chat_id"], str(thread.chat_id))
+        self.assertEqual(thread.messages.count(), 4)
+        thread.refresh_from_db()
+        self.assertEqual(thread.last_message_preview, "Continue this chat")
+        self.assertIn("First question", mock_chat.call_args.kwargs["user_prompt"])
+        self.mock_generate_chat_title.assert_not_called()
+
+    @override_settings(AI_ASSISTANT_ENABLED=True, GROQ_API_KEY="test-key")
+    def test_backend_data_groq_prompt_receives_thread_history(self):
+        thread = AIChatThread.objects.create(
+            user=self.coach,
+            title="Plan Chat",
+            last_message_preview="Plan answer",
+        )
+        AIChatMessage.objects.create(
+            thread=thread,
+            role=AIChatMessage.ROLE_USER,
+            content="Tell me about my training plans",
+        )
+        AIChatMessage.objects.create(
+            thread=thread,
+            role=AIChatMessage.ROLE_ASSISTANT,
+            content="You have one plan.",
+            mode=AIChatMessage.MODE_BACKEND_DATA,
+        )
+
+        with patch(
+            "ai_assistant.services.coach_ai_assistant_groq.GroqChatClient.chat_json",
+            return_value=json.dumps(
+                {
+                    "answer": "Here is the plan context.",
+                    "cards": [],
+                    "actions": [],
+                    "suggested_questions": [],
+                }
+            ),
+        ) as mock_chat:
+            response = self.client.post(
+                CHAT_URL,
+                {"message": "Explain my training plans", "chat_id": str(thread.chat_id)},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["answer"], "Here is the plan context.")
+        self.assertIn("RECENT_CONVERSATION", mock_chat.call_args.kwargs["user_prompt"])
+        self.assertIn("Tell me about my training plans", mock_chat.call_args.kwargs["user_prompt"])
+
+    def test_chat_list_returns_user_threads_newest_first(self):
+        old_thread = AIChatThread.objects.create(
+            user=self.coach,
+            title="Old Chat",
+            last_message_preview="Old assistant preview",
+        )
+        new_thread = AIChatThread.objects.create(
+            user=self.coach,
+            title="New Chat",
+            last_message_preview="New assistant preview",
+        )
+        other_thread = AIChatThread.objects.create(
+            user=self.other_coach,
+            title="Other Chat",
+            last_message_preview="Other preview",
+        )
+        AIChatMessage.objects.create(
+            thread=old_thread,
+            role=AIChatMessage.ROLE_USER,
+            content="Old user question",
+        )
+        AIChatMessage.objects.create(
+            thread=new_thread,
+            role=AIChatMessage.ROLE_USER,
+            content="New user question",
+        )
+        now = timezone.now()
+        AIChatThread.objects.filter(chat_id=old_thread.chat_id).update(updated_at=now - timedelta(days=1))
+        AIChatThread.objects.filter(chat_id=new_thread.chat_id).update(updated_at=now)
+        AIChatThread.objects.filter(chat_id=other_thread.chat_id).update(updated_at=now + timedelta(days=1))
+
+        response = self.client.get("/api/ai/chats/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([item["title"] for item in response.data["results"]], ["New Chat", "Old Chat"])
+        self.assertEqual(response.data["results"][0]["last_message_preview"], "New user question")
+        self.assertIsNone(response.data["next_before"])
+
+    def test_chat_detail_returns_thread_messages_oldest_to_newest_without_actions(self):
+        thread = AIChatThread.objects.create(
+            user=self.coach,
+            title="History Chat",
+            last_message_preview="Assistant answer",
+        )
+        user_message = AIChatMessage.objects.create(
+            thread=thread,
+            role=AIChatMessage.ROLE_USER,
+            content="Suggest 3 speed plans for Ahmad",
+        )
+        assistant_message = AIChatMessage.objects.create(
+            thread=thread,
+            role=AIChatMessage.ROLE_ASSISTANT,
+            content="I drafted 3 training plan options for Ahmad Saleh.",
+            html="<div>Plan cards</div>",
+            mode=AIChatMessage.MODE_PLAN_DRAFT,
+        )
+
+        response = self.client.get(f"/api/ai/chats/{thread.chat_id}/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["chat"]["title"], "History Chat")
+        self.assertEqual(
+            [message["message_id"] for message in response.data["messages"]],
+            [str(user_message.message_id), str(assistant_message.message_id)],
+        )
+        self.assertNotIn("actions", response.data["messages"][1])
+        self.assertEqual(response.data["messages"][1]["html"], "<div>Plan cards</div>")
+        self.assertEqual(response.data["messages"][1]["mode"], AIChatMessage.MODE_PLAN_DRAFT)
+
+    @override_settings(AI_ASSISTANT_ENABLED=True, GROQ_API_KEY="test-key")
+    def test_unowned_chat_id_returns_404_before_groq(self):
+        other_thread = AIChatThread.objects.create(
+            user=self.other_coach,
+            title="Other Chat",
+            last_message_preview="Other preview",
+        )
+
+        with patch("ai_assistant.services.coach_ai_assistant_groq.GroqChatClient.chat_text") as mock_chat:
+            response = self.client.post(
+                CHAT_URL,
+                {"message": "hello", "chat_id": str(other_thread.chat_id)},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 404)
+        mock_chat.assert_not_called()
 
     @override_settings(AI_ASSISTANT_ENABLED=True, GROQ_API_KEY="test-key")
     def test_player_can_use_chatbot_mode(self):
@@ -483,7 +718,8 @@ class CoachAIAssistantTests(TestCase):
         self.assertIn("0 4px 14px rgba(15,23,42,0.06)", response.data["html"])
         self.assertIn("Three clean drafts for <strong>Ahmad Saleh</strong>", response.data["html"])
         self.assertIn("<strong style=\"color: #0f172a;\">2 sessions</strong> &middot;", response.data["html"])
-        self.assertIn("May", response.data["html"])
+        expected_start_month = (timezone.localdate() + timedelta(days=1)).strftime("%b")
+        self.assertIn(expected_start_month, response.data["html"])
         self.assertIn("09:00&ndash;10:00", response.data["html"])
         self.assertIn("Day 1 &middot; Acceleration Mechanics", response.data["html"])
         self.assertIn("Individual", response.data["html"])
@@ -874,6 +1110,32 @@ class CoachAIAssistantTests(TestCase):
 
 
 class GroqChatClientTests(TestCase):
+    @override_settings(GROQ_API_KEY="test-key")
+    def test_chat_title_uses_groq_title(self):
+        with patch(
+            "ai_assistant.services.coach_ai_assistant_groq.GroqChatClient.chat_text",
+            return_value="Speed Plans For Ahmad",
+        ):
+            title = build_chat_title(
+                user_message="Suggest 3 speed plans for Ahmad",
+                assistant_answer="I drafted 3 training plan options for Ahmad Saleh.",
+            )
+
+        self.assertEqual(title, "Speed Plans For Ahmad")
+
+    @override_settings(GROQ_API_KEY="test-key")
+    def test_chat_title_falls_back_to_first_message_when_groq_fails(self):
+        with patch(
+            "ai_assistant.services.coach_ai_assistant_groq.GroqChatClient.chat_text",
+            side_effect=GroqServiceUnavailable("unavailable"),
+        ):
+            title = build_chat_title(
+                user_message="Suggest 3 speed plans for Ahmad",
+                assistant_answer="I drafted 3 training plan options for Ahmad Saleh.",
+            )
+
+        self.assertEqual(title, "Suggest 3 speed plans for Ahmad")
+
     @override_settings(GROQ_API_KEY="test-key", GROQ_MODEL="primary-model", GROQ_FALLBACK_MODEL="")
     @patch("openai.OpenAI", return_value=Mock())
     def test_json_chat_retries_without_response_format(self, mock_openai):

@@ -207,6 +207,8 @@ http://127.0.0.1:8000/
 | `AI_RANDOM_SEED` | No | `7` | Seed used to reduce repeated-answer drift |
 | `AI_MAX_CONTEXT_DAYS` | No | `14` | Default recent backend data window |
 | `AI_CONVERSATION_CACHE_TTL_SECONDS` | No | `1800` | Server-side AI plan draft TTL |
+| `AI_CHAT_HISTORY_MAX_PROMPT_MESSAGES` | No | `12` | Recent messages from the selected chat thread included as AI context |
+| `AI_CHAT_HISTORY_MAX_PROMPT_CHARS` | No | `4000` | Max characters of recent chat history sent to Groq |
 
 ---
 
@@ -228,9 +230,24 @@ AI_RESPONSE_TEMPERATURE=0.2
 AI_RANDOM_SEED=7
 AI_MAX_CONTEXT_DAYS=14
 AI_CONVERSATION_CACHE_TTL_SECONDS=1800
+AI_CHAT_HISTORY_MAX_PROMPT_MESSAGES=12
+AI_CHAT_HISTORY_MAX_PROMPT_CHARS=4000
 ```
 
 ### Chat example
+
+The mobile app calls Django only. Django authenticates the user, rejects unsupported client-supplied identity/context
+fields, routes safe backend-data questions to permission-scoped Django context, and answers clear factual questions
+directly when possible. Questions that need language generation call Groq server-side. Coach plan requests resolve
+player names from the signed-in coach's roster, ask Groq for 1 to 5 structured JSON plan options, validate and repair
+the JSON when needed, store a server-side draft, render sanitized HTML, and return native app actions for confirmation.
+Successful chat responses are also saved into ChatGPT-style chat threads. If the mobile app omits `chat_id`,
+Django creates a new thread and returns its generated title. To continue a thread, the mobile app can either send
+`chat_id` to `/api/ai/chat/` or post directly to `/api/ai/chats/<chat_uuid>/`. Django validates ownership, appends
+the new messages, and includes recent messages from that thread as assistant context. Chat history list previews show
+the latest user question.
+
+Manual test after logging in and sending the JWT access token:
 
 ```http
 POST http://127.0.0.1:8000/api/ai/chat/
@@ -241,6 +258,49 @@ Content-Type: application/json
   "message": "What is my latest session?",
   "response_format": "html"
 }
+```
+
+### Chat history examples
+
+Continue an existing AI chat thread by sending the returned `chat_id`:
+
+```http
+POST http://127.0.0.1:8000/api/ai/chat/
+Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{
+  "message": "What about tomorrow?",
+  "response_format": "html",
+  "chat_id": "<chat_uuid>"
+}
+```
+
+Or continue directly inside one chat thread:
+
+```http
+POST http://127.0.0.1:8000/api/ai/chats/<chat_uuid>/
+Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{
+  "message": "What about tomorrow?",
+  "response_format": "html"
+}
+```
+
+Load ChatGPT-style chat history:
+
+```http
+GET http://127.0.0.1:8000/api/ai/chats/?limit=20
+Authorization: Bearer <access_token>
+```
+
+Load messages for one saved chat:
+
+```http
+GET http://127.0.0.1:8000/api/ai/chats/<chat_uuid>/?limit=50
+Authorization: Bearer <access_token>
 ```
 
 ### Player weekly count example
