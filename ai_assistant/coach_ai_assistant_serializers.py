@@ -27,6 +27,26 @@ class AIChatRequestSerializer(StrictFieldsSerializer):
         required=False,
         default="html",
     )
+    chat_id = serializers.UUIDField(required=False)
+
+
+class AIChatContinueRequestSerializer(StrictFieldsSerializer):
+    message = serializers.CharField(max_length=2000, trim_whitespace=True)
+    response_format = serializers.ChoiceField(
+        choices=("html",),
+        required=False,
+        default="html",
+    )
+
+
+class AIChatThreadListQuerySerializer(serializers.Serializer):
+    limit = serializers.IntegerField(min_value=1, max_value=50, required=False, default=20)
+    before = serializers.DateTimeField(required=False)
+
+
+class AIChatMessageListQuerySerializer(serializers.Serializer):
+    limit = serializers.IntegerField(min_value=1, max_value=100, required=False, default=50)
+    before = serializers.DateTimeField(required=False)
 
 
 class AIActionConfirmRequestSerializer(StrictFieldsSerializer):

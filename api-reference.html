@@ -604,22 +604,28 @@
         <h2>AI Assistant</h2>
 
         <div class="endpoint"
-             data-search="POST /api/ai/chat ai assistant chatbot agent groq training plans plan count message response_format html draft_id option_id select_plan_option select_player start_date end_date">
+             data-search="POST /api/ai/chat ai assistant chatbot agent groq training plans chat_id chat history thread title messages plan count message response_format html draft_id option_id select_plan_option select_player start_date end_date">
             <div><span class="badge post">POST</span><span class="path">/api/ai/chat/</span></div>
             <p class="meta">Authenticated player or approved coach. This endpoint is chatbot, app-data assistant, and
                 agent in one endpoint: app-data questions such as latest sessions, attendance, progress, readiness,
                 players, and plans are answered from permission-scoped Django backend context; normal non-data messages
                 get a concise Groq chatbot answer; coach plan requests for one or more players trigger the server-side
                 agent workflow. The mobile app sends a message to Django only; Django detects player names from the message inside the
-                signed-in coach's roster, calls Groq server-side when needed, stores generated plan options as a
-                server-side draft, renders safe mobile HTML, and returns native actions for Kotlin Compose buttons.
+                signed-in coach's roster, calls Groq server-side when needed, creates or continues a named chat
+                history thread, stores generated plan options as a server-side draft, renders safe mobile HTML, and
+                returns native actions for Kotlin Compose buttons.
                 The mobile app must not send player IDs, role, coach IDs, screen context, or HTML.</p>
             <div class="grid">
                 <div class="card">
                     <h4>Request Body</h4>
-                    <pre>{
+<pre>{
   "message": "Suggest 2 plans for Ahmad",
   "response_format": "html"
+}</pre>
+                    <pre>{
+  "message": "Make it more recovery focused",
+  "response_format": "html",
+  "chat_id": "existing-chat-uuid"
 }</pre>
                     <pre>{
   "message": "Suggest 3 training plans for Omar and Kareem",
@@ -633,6 +639,12 @@
                 <div class="card">
                     <h4>Response 200</h4>
                     <pre>{
+  "chat": {
+    "chat_id": "chat-thread-uuid",
+    "title": "Training Help",
+    "created_at": "2026-06-09T12:00:00Z",
+    "updated_at": "2026-06-09T12:00:05Z"
+  },
   "answer": "I can help with training, recovery, players, and plan creation.",
   "render_type": "html",
   "html": "&lt;div style=\"...\"&gt;I can help with training...&lt;/div&gt;",
@@ -645,6 +657,12 @@
   ]
 }</pre>
                     <pre>{
+  "chat": {
+    "chat_id": "chat-thread-uuid",
+    "title": "Speed Plans For Ahmad",
+    "created_at": "2026-06-09T12:00:00Z",
+    "updated_at": "2026-06-09T12:00:05Z"
+  },
   "answer": "I drafted 2 training plan options for Ahmad Saleh.",
   "render_type": "html",
   "html": "&lt;div style=\"...\"&gt;...safe plan cards with compact date summaries and preview session rows...&lt;/div&gt;",
@@ -668,6 +686,12 @@
                 <div class="card">
                     <h4>Multiple Player Match</h4>
                     <pre>{
+  "chat": {
+    "chat_id": "chat-thread-uuid",
+    "title": "Plans For Ahmad",
+    "created_at": "2026-06-09T12:00:00Z",
+    "updated_at": "2026-06-09T12:00:05Z"
+  },
   "answer": "I found more than one matching player. Please choose the player before I draft plans.",
   "render_type": "html",
   "html": "&lt;div style=\"...\"&gt;I found more than one matching player...&lt;/div&gt;",
@@ -698,9 +722,19 @@
                     <ul>
                         <li><code>message</code>: required string, max 2000 characters.</li>
                         <li><code>response_format</code>: optional, currently <code>html</code>.</li>
+                        <li><code>chat_id</code>: optional UUID. Omit it to create a new named chat thread. Send it
+                            on follow-up messages to append to an existing thread and include recent thread messages as
+                            assistant context, or call <code>POST /api/ai/chats/{chat_id}/</code> instead.</li>
+                        <li><code>chat</code>: always present on successful assistant responses. The mobile app should
+                            store <code>chat.chat_id</code> and use it to continue the same conversation.</li>
                         <li>Rejected request fields: <code>selected_player_id</code>, <code>screen_context</code>,
                             <code>user_id</code>, <code>coach_id</code>, <code>role</code>, <code>html</code>, and
                             <code>player_id</code>.</li>
+                        <li>New chat titles are generated server-side with Groq after the first successful response. If
+                            title generation fails, Django falls back to a trimmed title from the first user message.</li>
+                        <li>Chat messages are saved only after successful <code>200</code> assistant responses. Failed
+                            validation, disabled AI, missing Groq key, permission failures, and provider errors do not
+                            create history messages.</li>
                         <li>Normal chatbot answers return the same mobile response shape with empty
                             <code>actions</code> and three <code>suggested_questions</code>. Normal answer HTML is
                             rendered as a white card on a full-width white response surface, avoiding the light gray
@@ -755,6 +789,145 @@ HTTP 503   { "detail": "Missing GROQ_API_KEY." }
 HTTP 503   { "detail": "Groq service is unavailable." }
 HTTP 503   { "detail": "Groq service is unavailable. Provider status: 429." }
 HTTP 504   { "detail": "Groq request timed out." }</pre>
+                </div>
+            </div>
+        </div>
+
+        <div class="endpoint"
+             data-search="GET /api/ai/chats ai assistant chat history thread list title preview next_before limit before">
+            <div><span class="badge get">GET</span><span class="path">/api/ai/chats/</span></div>
+            <p class="meta">Authenticated user only. Returns the signed-in user's saved AI chat threads for a
+                ChatGPT-style history list. Threads are ordered by latest activity. Chats are kept indefinitely in v1;
+                there is no search, rename, or delete endpoint yet. The preview is the latest user question in the
+                chat, not the assistant answer.</p>
+            <div class="grid">
+                <div class="card">
+                    <h4>Query Params</h4>
+                    <pre>GET /api/ai/chats/?limit=20
+GET /api/ai/chats/?limit=20&amp;before=2026-06-09T12:00:05Z</pre>
+                </div>
+                <div class="card">
+                    <h4>Response 200</h4>
+                    <pre>{
+  "results": [
+    {
+      "chat_id": "chat-thread-uuid",
+      "title": "Speed Plans For Ahmad",
+      "last_message_preview": "Suggest 3 speed plans for Ahmad",
+      "created_at": "2026-06-09T12:00:00Z",
+      "updated_at": "2026-06-09T12:00:05Z"
+    }
+  ],
+  "next_before": null
+}</pre>
+                </div>
+                <div class="card">
+                    <h4>Expected Values</h4>
+                    <ul>
+                        <li><code>limit</code>: optional integer from <code>1</code> to <code>50</code>, default
+                            <code>20</code>.</li>
+                        <li><code>before</code>: optional ISO datetime cursor. Use <code>next_before</code> from the
+                            previous response to load older chats.</li>
+                        <li>Only chats owned by the authenticated user are returned.</li>
+                        <li><code>last_message_preview</code> is derived from the latest saved USER message.</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+
+        <div class="endpoint"
+             data-search="GET /api/ai/chats/{chat_id} ai assistant chat history messages user assistant html mode next_before limit before">
+            <div><span class="badge get">GET</span><span class="path">/api/ai/chats/{chat_id}/</span></div>
+            <p class="meta">Authenticated user only. Loads messages for one saved AI chat thread. Historical assistant
+                messages include display HTML when it was saved, but they do not include native action buttons; action
+                buttons are returned only by the live <code>/api/ai/chat/</code> response.</p>
+            <div class="grid">
+                <div class="card">
+                    <h4>Query Params</h4>
+                    <pre>GET /api/ai/chats/chat-thread-uuid/?limit=50
+GET /api/ai/chats/chat-thread-uuid/?limit=50&amp;before=2026-06-09T12:00:00Z</pre>
+                </div>
+                <div class="card">
+                    <h4>Response 200</h4>
+                    <pre>{
+  "chat": {
+    "chat_id": "chat-thread-uuid",
+    "title": "Speed Plans For Ahmad"
+  },
+  "messages": [
+    {
+      "message_id": "message-uuid",
+      "role": "USER",
+      "content": "Suggest 3 speed plans for Ahmad",
+      "created_at": "2026-06-09T12:00:00Z"
+    },
+    {
+      "message_id": "message-uuid",
+      "role": "ASSISTANT",
+      "content": "I drafted 3 training plan options for Ahmad Saleh.",
+      "html": "&lt;div style=\"...\"&gt;...&lt;/div&gt;",
+      "mode": "PLAN_DRAFT",
+      "created_at": "2026-06-09T12:00:05Z"
+    }
+  ],
+  "next_before": null
+}</pre>
+                </div>
+                <div class="card">
+                    <h4>Expected Values</h4>
+                    <ul>
+                        <li><code>limit</code>: optional integer from <code>1</code> to <code>100</code>, default
+                            <code>50</code>.</li>
+                        <li><code>before</code>: optional ISO datetime cursor. Use <code>next_before</code> to load
+                            older messages.</li>
+                        <li><code>role</code>: <code>USER</code> or <code>ASSISTANT</code>.</li>
+                        <li><code>mode</code> on assistant messages: <code>CHAT</code>, <code>BACKEND_DATA</code>,
+                            <code>PLAN_DRAFT</code>, or <code>CLARIFICATION</code>.</li>
+                        <li><code>404</code> is returned when the chat does not exist or belongs to another user.</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+
+        <div class="endpoint"
+             data-search="POST /api/ai/chats/{chat_id} ai assistant continue chat thread message response_format html">
+            <div><span class="badge post">POST</span><span class="path">/api/ai/chats/{chat_id}/</span></div>
+            <p class="meta">Authenticated user only. Continues one existing AI chat thread. This is equivalent to
+                calling <code>POST /api/ai/chat/</code> with <code>chat_id</code>, but the chat id comes from the URL
+                instead of the JSON body.</p>
+            <div class="grid">
+                <div class="card">
+                    <h4>Request Body</h4>
+                    <pre>{
+  "message": "What about tomorrow?",
+  "response_format": "html"
+}</pre>
+                </div>
+                <div class="card">
+                    <h4>Response 200</h4>
+                    <pre>{
+  "chat": {
+    "chat_id": "chat-thread-uuid",
+    "title": "Speed Plans For Ahmad",
+    "created_at": "2026-06-09T12:00:00Z",
+    "updated_at": "2026-06-09T12:05:00Z"
+  },
+  "answer": "Here is a follow-up answer using the recent thread context.",
+  "render_type": "html",
+  "html": "&lt;div style=\"...\"&gt;Here is a follow-up answer...&lt;/div&gt;",
+  "cards": [],
+  "actions": [],
+  "suggested_questions": []
+}</pre>
+                </div>
+                <div class="card">
+                    <h4>Expected Values</h4>
+                    <ul>
+                        <li><code>message</code>: required string, max 2000 characters.</li>
+                        <li><code>response_format</code>: optional, currently <code>html</code>.</li>
+                        <li>Do not include <code>chat_id</code> in the JSON body for this endpoint.</li>
+                        <li><code>404</code> is returned when the chat does not exist or belongs to another user.</li>
+                    </ul>
                 </div>
             </div>
         </div>
